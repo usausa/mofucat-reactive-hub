@@ -2,6 +2,7 @@ namespace Mofucat.ReactiveHub;
 
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.SignalR;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
@@ -10,6 +11,8 @@ using Microsoft.Extensions.Logging;
 public sealed class HubServer : IAsyncDisposable
 {
     private WebApplication? app;
+
+    private volatile bool stopping;
 
     public int Port { get; private set; }
 
@@ -26,6 +29,7 @@ public sealed class HubServer : IAsyncDisposable
 
     public async Task StartAsync()
     {
+        stopping = false;
         var builder = WebApplication.CreateSlimBuilder([]);
         builder.Logging.ClearProviders();
         builder.WebHost.UseUrls($"http://127.0.0.1:{Port}");
@@ -37,6 +41,16 @@ public sealed class HubServer : IAsyncDisposable
         });
 
         app = builder.Build();
+        app.Use((context, next) =>
+        {
+            if (stopping)
+            {
+                context.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
+                return Task.CompletedTask;
+            }
+
+            return next(context);
+        });
         app.MapHub<TestHub>("/hub");
         await app.StartAsync();
 
@@ -50,6 +64,7 @@ public sealed class HubServer : IAsyncDisposable
             return;
         }
 
+        stopping = true;
         await app.StopAsync();
         await app.DisposeAsync();
         app = null;
