@@ -101,34 +101,45 @@ public sealed class ReactiveHubConnection : IDisposable, IAsyncDisposable
 
     private Task DisposeCore()
     {
-        Session? session;
+        Session? session = null;
+        var disposing = false;
         Task stopped;
-        lock (sync)
+        try
         {
-            if (disposed)
+            lock (sync)
             {
-                return stopping;
-            }
+                if (disposed)
+                {
+                    return stopping;
+                }
 
-            disposed = true;
-            session = current;
-            current = null;
-            if (session is not null)
+                disposed = true;
+                disposing = true;
+                session = current;
+                current = null;
+                if (session is not null)
+                {
+                    session.Active = false;
+                    stopping = Task.WhenAll(stopping, session.Stopped);
+                }
+                stopped = stopping;
+
+                connections.OnNext(null);
+                connections.OnCompleted();
+                status.OnNext(Disconnected);
+                status.OnCompleted();
+            }
+        }
+        finally
+        {
+            if (disposing)
             {
-                session.Active = false;
-                stopping = Task.WhenAll(stopping, session.Stopped);
+                session?.Dispose();
+                connections.Dispose();
+                status.Dispose();
             }
-            stopped = stopping;
-
-            connections.OnNext(null);
-            connections.OnCompleted();
-            status.OnNext(Disconnected);
-            status.OnCompleted();
         }
 
-        session?.Dispose();
-        connections.Dispose();
-        status.Dispose();
         return stopped;
     }
 
@@ -195,21 +206,31 @@ public sealed class ReactiveHubConnection : IDisposable, IAsyncDisposable
     // Releases the subscription. Stops the session if it is the current one (no-op if replaced or disposed)
     private void Release(Session session)
     {
-        lock (sync)
+        var released = false;
+        try
         {
-            if (!ReferenceEquals(current, session))
+            lock (sync)
             {
-                return;
+                if (!ReferenceEquals(current, session))
+                {
+                    return;
+                }
+
+                current = null;
+                released = true;
+                session.Active = false;
+                stopping = Task.WhenAll(stopping, session.Stopped);
+                connections.OnNext(null);
+                status.OnNext(Disconnected);
             }
-
-            current = null;
-            session.Active = false;
-            stopping = Task.WhenAll(stopping, session.Stopped);
-            connections.OnNext(null);
-            status.OnNext(Disconnected);
         }
-
-        session.Dispose();
+        finally
+        {
+            if (released)
+            {
+                session.Dispose();
+            }
+        }
     }
 
     private HubConnection CreateConnection(Uri url, Action<HttpConnectionOptions>? configure, Action<IHubConnectionBuilder>? build)
@@ -415,10 +436,16 @@ public sealed class ReactiveHubConnection : IDisposable, IAsyncDisposable
         // Stops the observation (the observer completes), then stops and disposes the connection
         public void Dispose()
         {
-            stop.OnNext(Unit.Default);
-            stop.Dispose();
-            subscription?.Dispose();
-            _ = StopAsync();
+            try
+            {
+                stop.OnNext(Unit.Default);
+            }
+            finally
+            {
+                stop.Dispose();
+                subscription?.Dispose();
+                _ = StopAsync();
+            }
         }
 
         private async Task StopAsync()
