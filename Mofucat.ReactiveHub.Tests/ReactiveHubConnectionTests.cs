@@ -5,7 +5,9 @@ using System.Reactive;
 using System.Reactive.Linq;
 using System.Reactive.Subjects;
 
+using Microsoft.AspNetCore.Connections;
 using Microsoft.AspNetCore.SignalR;
+using Microsoft.Extensions.DependencyInjection;
 
 public sealed class ReactiveHubConnectionTests
 {
@@ -421,6 +423,34 @@ public sealed class ReactiveHubConnectionTests
         finally
         {
             // Disposing again does nothing
+            await hub.DisposeAsync();
+        }
+    }
+
+    [Fact]
+    public async Task StopFailureStillDisposesConnection()
+    {
+        await using var server = await HubServer.CreateAsync();
+        using var factory = new FailingStopConnectionFactory();
+        using var recorder = new Recorder<HubStatus>();
+
+        var hub = new ReactiveHubConnection(retryDelays: FastRetryDelays);
+        try
+        {
+            using var subscription = hub.Connect(
+                    server.Url,
+                    build: builder => builder.Services.AddSingleton<IConnectionFactory>(_ => factory))
+                .Subscribe(recorder);
+            var connected = await recorder.WaitForAsync(HubStatusKind.Connected);
+
+            await hub.DisposeAsync();
+
+            var events = await server.WaitForEventsAsync(2);
+            Assert.Equal([$"connected:{connected.ConnectionId}", $"disconnected:{connected.ConnectionId}"], events);
+            Assert.True(factory.Disposed);
+        }
+        finally
+        {
             await hub.DisposeAsync();
         }
     }

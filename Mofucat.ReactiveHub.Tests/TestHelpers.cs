@@ -1,8 +1,11 @@
 namespace Mofucat.ReactiveHub;
 
+using System.Net;
 using System.Reactive.Concurrency;
 using System.Threading.Channels;
 
+using Microsoft.AspNetCore.Connections;
+using Microsoft.AspNetCore.Http.Connections.Client;
 using Microsoft.Reactive.Testing;
 
 public static class TestSettings
@@ -99,5 +102,36 @@ public sealed class SignalingTestScheduler : TestScheduler, IDisposable
         {
             throw new TimeoutException("Nothing scheduled.");
         }
+    }
+}
+
+public sealed class FailingStopConnectionFactory : IConnectionFactory, IDisposable
+{
+    public bool Disposed { get; private set; }
+
+    public void Dispose()
+    {
+        Disposed = true;
+    }
+
+    public async ValueTask<ConnectionContext> ConnectAsync(EndPoint endpoint, CancellationToken cancellationToken = default)
+    {
+        var connection = new FailingStopConnection(((UriEndPoint)endpoint).Uri);
+        await connection.StartAsync(TransferFormat.Text, cancellationToken);
+        return connection;
+    }
+}
+
+public sealed class FailingStopConnection : HttpConnection
+{
+    public FailingStopConnection(Uri url)
+        : base(url)
+    {
+    }
+
+    public override async ValueTask DisposeAsync()
+    {
+        await base.DisposeAsync();
+        throw new IOException("Close failed.");
     }
 }

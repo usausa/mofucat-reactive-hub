@@ -425,8 +425,14 @@ public sealed class ReactiveHubConnection : IDisposable, IAsyncDisposable
         {
             try
             {
-                await Connection.StopAsync().ConfigureAwait(false);
-                await Connection.DisposeAsync().ConfigureAwait(false);
+                try
+                {
+                    await Connection.StopAsync().ConfigureAwait(false);
+                }
+                finally
+                {
+                    await Connection.DisposeAsync().ConfigureAwait(false);
+                }
             }
             catch (Exception ex) when (ex is InvalidOperationException or IOException or WebSocketException)
             {
