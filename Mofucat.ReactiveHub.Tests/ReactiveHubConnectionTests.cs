@@ -152,7 +152,7 @@ public sealed class ReactiveHubConnectionTests
         await using var hub = new ReactiveHubConnection(retryDelays: FastRetryDelays);
         using var recorder = new Recorder<HubStatus>();
 
-        using var subscription = hub.Connect(server.Url).Subscribe(recorder);
+        using var subscription = hub.Connect(server.Url, server.Configure).Subscribe(recorder);
         var first = await recorder.WaitForAsync(HubStatusKind.Connected);
 
         await server.StopAsync();
@@ -182,6 +182,33 @@ public sealed class ReactiveHubConnectionTests
 
         // The server closes the connection without allowing reconnect
         Assert.True(await hub.TrySendAsync("Abort", Cancel));
+
+        var connecting = await recorder.NextAsync();
+        Assert.Equal(HubStatusKind.Connecting, connecting.Kind);
+
+        var second = await recorder.WaitForAsync(HubStatusKind.Connected);
+        Assert.NotEqual(first.ConnectionId, second.ConnectionId);
+        Assert.True(hub.IsConnected);
+    }
+
+    [Fact]
+    public async Task ClosedWhileNotifyingConnectedRestartsFromInitialConnect()
+    {
+        await using var server = await HubServer.CreateAsync();
+        server.Tracker.RejectCount = 1;
+        await using var hub = new ReactiveHubConnection(retryDelays: FastRetryDelays);
+        using var recorder = new Recorder<HubStatus>();
+
+        using var subscription = hub.Connect(server.Url)
+            .Do(static x =>
+            {
+                if (x.Kind == HubStatusKind.Connected)
+                {
+                    Thread.Sleep(Quiet);
+                }
+            })
+            .Subscribe(recorder);
+        var first = await recorder.WaitForAsync(HubStatusKind.Connected);
 
         var connecting = await recorder.NextAsync();
         Assert.Equal(HubStatusKind.Connecting, connecting.Kind);
@@ -255,6 +282,99 @@ public sealed class ReactiveHubConnectionTests
 
         var connected = await recorder.WaitForAsync(HubStatusKind.Connected);
         Assert.NotNull(connected.ConnectionId);
+        Assert.True(hub.IsConnected);
+    }
+
+    [Fact]
+    public async Task ClosedRightAfterConnectFollowsDelaysAndResume()
+    {
+        await using var server = await HubServer.CreateAsync();
+        server.Tracker.RejectCount = 4;
+
+        using var scheduler = new SignalingTestScheduler();
+        TimeSpan[] delays = [TimeSpan.Zero, TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(5)];
+        await using var hub = new ReactiveHubConnection(retryDelays: delays, scheduler: scheduler);
+        using var recorder = new Recorder<HubStatus>();
+
+        // Resume cuts the 4th wait short
+        var waits = 0;
+        var resume = Observable.Defer(() => ++waits == 4 ? Observable.Return(Unit.Default) : Observable.Never<Unit>());
+
+        using var subscription = hub.Connect(server.Url, resume: resume).Subscribe(recorder);
+
+        // 1st connection is closed, connect again after 0
+        await recorder.WaitForAsync(HubStatusKind.Connected);
+        Assert.NotNull((await recorder.NextAsync()).Error);
+        await scheduler.WaitScheduledAsync(Cancel);
+        scheduler.AdvanceBy(1);
+
+        // 2nd connection is closed, connect again after 2 seconds
+        Assert.Equal(HubStatusKind.Connected, (await recorder.NextAsync()).Kind);
+        Assert.NotNull((await recorder.NextAsync()).Error);
+        await scheduler.WaitScheduledAsync(Cancel);
+        scheduler.AdvanceBy(TimeSpan.FromSeconds(1).Ticks);
+        Assert.Null(await recorder.NextOrDefaultAsync(Quiet));
+        scheduler.AdvanceBy(TimeSpan.FromSeconds(1).Ticks);
+
+        // 3rd connection is closed, connect again after 5 seconds
+        Assert.Equal(HubStatusKind.Connected, (await recorder.NextAsync()).Kind);
+        Assert.NotNull((await recorder.NextAsync()).Error);
+        await scheduler.WaitScheduledAsync(Cancel);
+        scheduler.AdvanceBy(TimeSpan.FromSeconds(4).Ticks);
+        Assert.Null(await recorder.NextOrDefaultAsync(Quiet));
+        scheduler.AdvanceBy(TimeSpan.FromSeconds(1).Ticks);
+
+        // 4th connection is closed, connect again without waiting
+        Assert.Equal(HubStatusKind.Connected, (await recorder.NextAsync()).Kind);
+        Assert.NotNull((await recorder.NextAsync()).Error);
+
+        Assert.Equal(HubStatusKind.Connected, (await recorder.NextAsync()).Kind);
+        Assert.True(hub.IsConnected);
+    }
+
+    [Fact]
+    public async Task DelaysStartOverAfterLastingConnection()
+    {
+        await using var server = await HubServer.CreateAsync();
+        server.Tracker.RejectCount = 2;
+
+        using var scheduler = new SignalingTestScheduler();
+        TimeSpan[] delays = [TimeSpan.Zero, TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(5)];
+        await using var hub = new ReactiveHubConnection(retryDelays: delays, scheduler: scheduler);
+        using var recorder = new Recorder<HubStatus>();
+
+        using var subscription = hub.Connect(server.Url).Subscribe(recorder);
+
+        // The first 2 connections are closed right after connecting
+        await recorder.WaitForAsync(HubStatusKind.Connected);
+        await scheduler.WaitScheduledAsync(Cancel);
+        scheduler.AdvanceBy(1);
+        await recorder.WaitForAsync(HubStatusKind.Connected);
+        await scheduler.WaitScheduledAsync(Cancel);
+        scheduler.AdvanceBy(TimeSpan.FromSeconds(2).Ticks);
+
+        // The 3rd connection lasts longer than the next delay (5 seconds)
+        await recorder.WaitForAsync(HubStatusKind.Connected);
+        Assert.True(await hub.TryInvokeAsync("Ping", Cancel));
+        scheduler.AdvanceBy(TimeSpan.FromSeconds(6).Ticks);
+
+        server.Tracker.RejectCount = 1;
+        Assert.True(await hub.TrySendAsync("Abort", Cancel));
+
+        // Connect again after 0
+        Assert.Equal(HubStatusKind.Connecting, (await recorder.NextAsync()).Kind);
+        await scheduler.WaitScheduledAsync(Cancel);
+        scheduler.AdvanceBy(1);
+
+        // 4th connection is closed right after connecting, connect again after 2 seconds
+        Assert.Equal(HubStatusKind.Connected, (await recorder.NextAsync()).Kind);
+        Assert.NotNull((await recorder.NextAsync()).Error);
+        await scheduler.WaitScheduledAsync(Cancel);
+        scheduler.AdvanceBy(TimeSpan.FromSeconds(1).Ticks);
+        Assert.Null(await recorder.NextOrDefaultAsync(Quiet));
+        scheduler.AdvanceBy(TimeSpan.FromSeconds(1).Ticks);
+
+        Assert.Equal(HubStatusKind.Connected, (await recorder.NextAsync()).Kind);
         Assert.True(hub.IsConnected);
     }
 

@@ -2,7 +2,7 @@ namespace Mofucat.ReactiveHub;
 
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
-using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Http.Connections.Client;
 using Microsoft.AspNetCore.SignalR;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
@@ -29,7 +29,6 @@ public sealed class HubServer : IAsyncDisposable
 
     public async Task StartAsync()
     {
-        stopping = false;
         var builder = WebApplication.CreateSlimBuilder([]);
         builder.Logging.ClearProviders();
         builder.WebHost.UseUrls($"http://127.0.0.1:{Port}");
@@ -41,20 +40,11 @@ public sealed class HubServer : IAsyncDisposable
         });
 
         app = builder.Build();
-        app.Use((context, next) =>
-        {
-            if (stopping)
-            {
-                context.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
-                return Task.CompletedTask;
-            }
-
-            return next(context);
-        });
         app.MapHub<TestHub>("/hub");
         await app.StartAsync();
 
         Port = new Uri(app.Urls.First()).Port;
+        stopping = false;
     }
 
     public async Task StopAsync()
@@ -75,6 +65,11 @@ public sealed class HubServer : IAsyncDisposable
         await StopAsync();
     }
 
+    public void Configure(HttpConnectionOptions options)
+    {
+        options.HttpMessageHandlerFactory = handler => new StopHandler(this, handler);
+    }
+
     // Waits until the server has seen the number of connection events
     public async Task<IReadOnlyList<string>> WaitForEventsAsync(int count)
     {
@@ -92,6 +87,20 @@ public sealed class HubServer : IAsyncDisposable
 
         throw new TimeoutException($"Events not reached. count=[{count}]");
     }
+
+    private sealed class StopHandler : DelegatingHandler
+    {
+        private readonly HubServer server;
+
+        public StopHandler(HubServer server, HttpMessageHandler handler)
+            : base(handler)
+        {
+            this.server = server;
+        }
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
+            server.stopping ? throw new HttpRequestException("The server is stopped.") : base.SendAsync(request, cancellationToken);
+    }
 }
 
 // Records connected / disconnected events on the server side
@@ -100,6 +109,8 @@ public sealed class ConnectionTracker
     private readonly Lock sync = new();
 
     private readonly List<string> events = [];
+
+    public int RejectCount { get; set; }
 
     public IReadOnlyList<string> Events
     {
@@ -135,6 +146,12 @@ public sealed class TestHub : Hub
     public override Task OnConnectedAsync()
     {
         tracker.Add($"connected:{Context.ConnectionId}");
+        if (tracker.RejectCount > 0)
+        {
+            tracker.RejectCount--;
+            throw new HubException("rejected");
+        }
+
         return base.OnConnectedAsync();
     }
 

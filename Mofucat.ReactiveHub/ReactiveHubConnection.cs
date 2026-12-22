@@ -281,11 +281,20 @@ public sealed class ReactiveHubConnection : IDisposable, IAsyncDisposable
             connection.Reconnecting += OnReconnecting;
             connection.Reconnected += OnReconnected;
 
+            var lifetime = scheduler.StartStopwatch();
+
+            TimeSpan GetRetryDelay(int index) => retryDelays[Math.Min(index, retryDelays.Count - 1)];
+
+            IObservable<Unit> WaitRetryDelay(int index) => Observable.Timer(GetRetryDelay(index), scheduler)
+                .Select(static _ => Unit.Default)
+                .Amb(resume.Take(1));
+
             // Single connect attempt (after the previous connection has stopped). A failure is reported before retrying
             var attempt = Observable.FromAsync(async cancel =>
                 {
                     await ready.WaitAsync(cancel).ConfigureAwait(false);
                     await connection.StartAsync(cancel).ConfigureAwait(false);
+                    lifetime = scheduler.StartStopwatch();
                 })
                 .Select(_ => new HubStatus(HubStatusKind.Connected, connection.ConnectionId, null))
                 .Catch(static (Exception ex) => Observable.Return(new HubStatus(HubStatusKind.Connecting, null, ex)).Concat(Observable.Throw<HubStatus>(ex)));
@@ -293,14 +302,17 @@ public sealed class ReactiveHubConnection : IDisposable, IAsyncDisposable
             // Initial connect: retry with backoff (resume cuts the wait short)
             var connect = attempt.RetryWhen(errors => errors
                 .Select(static (_, index) => index)
-                .SelectMany(index => Observable.Timer(retryDelays[Math.Min(index, retryDelays.Count - 1)], scheduler)
-                    .Select(static _ => Unit.Default)
-                    .Amb(resume.Take(1))));
+                .SelectMany(WaitRetryDelay));
 
             // Connected -> Closed -> start over from the initial connect
-            var session = connect
-                .Concat(closed.Take(1).Select(static ex => new HubStatus(HubStatusKind.Connecting, null, ex)))
-                .Repeat();
+            var session = Observable.Defer(() =>
+                {
+                    var close = closed.Take(1).Replay(1).AutoConnect(0);
+                    return connect.Concat(close.Select(static ex => new HubStatus(HubStatusKind.Connecting, null, ex)));
+                })
+                .RepeatWhen(completed => completed
+                    .Scan(-1, (index, _) => lifetime.Elapsed > GetRetryDelay(index + 1) ? 0 : index + 1)
+                    .SelectMany(WaitRetryDelay));
 
             var subscription = Observable.Merge(
                     session,
