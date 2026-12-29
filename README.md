@@ -37,8 +37,11 @@ var echo = await hub.InvokeAsync<string>("Echo", "hello");
 * Disconnections after connecting are handled by the automatic reconnect of `HubConnection` with the same delays. `Reconnecting` / `Connected` are reported.
 * When the connection is closed (reconnect given up / closed by the server), it starts over from the initial connect.
 * `Connect()` is last-wins. Subscribing again completes the previous observer, stops the previous connection and starts a new one after the stop has completed (never two connections at once). `On()` and invocations follow the new connection.
-* `Status` publishes the latest status to any subscriber (`Disconnected` while not connected).
-* Statuses and messages are notified on background threads.
+* `TrySendAsync()` / `TryInvokeAsync()` return `false` if nothing was sent. `TryInvokeAsync()` throws if the connection is closed before the result arrives.
+* `Status` publishes the latest status to any subscriber (`Disconnected` while `Connect()` is not subscribed, `Connecting` / `Reconnecting` while trying to connect).
+* Statuses and messages are notified on background threads. The statuses of subscribing and disposing are notified on the calling thread.
+* Do not wait in a notification for another thread that calls `Connect()` or `Dispose()` of the same hub (deadlock). Waiting for an invocation is fine.
+* An exception thrown by a status subscriber stops the connection. An exception thrown by an `On()` subscriber ends only that subscription.
 * `Dispose()` stops the connection without waiting, `DisposeAsync()` waits for the stop.
 
 ### Options
@@ -59,7 +62,8 @@ Register again after every (re)connect:
 ```csharp
 using var registration = hub.Status
     .Where(x => x.Kind == HubStatusKind.Connected)
-    .SelectMany(_ => hub.TryInvokeAsync("Register", deviceId).AsTask())
+    .SelectMany(_ => Observable.FromAsync(cancel => hub.TryInvokeAsync("Register", deviceId, cancel).AsTask())
+        .Catch(Observable.Return(false)))
     .Subscribe();
 ```
 

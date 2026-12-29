@@ -2,12 +2,14 @@
 namespace Mofucat.ReactiveHub;
 
 using System.Reactive;
+using System.Reactive.Disposables;
 using System.Reactive.Linq;
 using System.Reactive.Subjects;
 
 using Microsoft.AspNetCore.Connections;
 using Microsoft.AspNetCore.SignalR;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 
 public sealed class ReactiveHubConnectionTests
 {
@@ -139,6 +141,32 @@ public sealed class ReactiveHubConnectionTests
 
         Assert.Equal(1, built);
         Assert.Equal("test", await hub.InvokeAsync<string>("Header", "X-Test", Cancel));
+    }
+
+    [Fact]
+    public async Task PreviousObserverFailureOnReplaceStopsConnection()
+    {
+        await using var server = await HubServer.CreateAsync();
+        await using var hub = new ReactiveHubConnection(retryDelays: FastRetryDelays);
+        using var recorder1 = new Recorder<HubStatus>();
+        using var recorder2 = new Recorder<HubStatus>();
+        using var recorder3 = new Recorder<HubStatus>();
+        var failure = new InvalidOperationException("Observer failed.");
+
+        using var subscription1 = hub.Connect(server.Url).Subscribe(recorder1.OnNext, () => throw failure);
+        var first = await recorder1.WaitForAsync(HubStatusKind.Connected);
+
+        Assert.Same(failure, Assert.Throws<InvalidOperationException>(() => hub.Connect(server.Url).Subscribe(recorder2)));
+
+        await recorder2.Completed;
+        Assert.Null(hub.ConnectionId);
+        Assert.Equal(HubStatusKind.Disconnected, (await hub.Status.FirstAsync()).Kind);
+
+        using var subscription3 = hub.Connect(server.Url).Subscribe(recorder3);
+        var third = await recorder3.WaitForAsync(HubStatusKind.Connected);
+
+        var events = await server.WaitForEventsAsync(3);
+        Assert.Equal([$"connected:{first.ConnectionId}", $"disconnected:{first.ConnectionId}", $"connected:{third.ConnectionId}"], events);
     }
 
     // ------------------------------------------------------------
@@ -469,6 +497,71 @@ public sealed class ReactiveHubConnectionTests
         Assert.True(hub.IsConnected);
     }
 
+    [Fact]
+    public async Task ArgumentFailurePropagates()
+    {
+        await using var server = await HubServer.CreateAsync();
+        await using var hub = new ReactiveHubConnection(retryDelays: FastRetryDelays);
+        using var recorder = new Recorder<HubStatus>();
+
+        using var subscription = hub.Connect(server.Url).Subscribe(recorder);
+        await recorder.WaitForAsync(HubStatusKind.Connected);
+
+        var failure = new InvalidOperationException("Argument failed.");
+        var argument = new FailingArgument(failure);
+        Assert.Same(failure, await Assert.ThrowsAsync<InvalidOperationException>(async () => await hub.TrySendAsync("Echo", argument, Cancel)));
+        Assert.Same(failure, await Assert.ThrowsAsync<InvalidOperationException>(async () => await hub.TryInvokeAsync("Echo", argument, Cancel)));
+        Assert.True(hub.IsConnected);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ClosedBeforeSendReturnsFalse(bool invoke)
+    {
+        await using var server = await HubServer.CreateAsync();
+        await using var hub = new ReactiveHubConnection(retryDelays: FastRetryDelays);
+        using var recorder = new Recorder<HubStatus>();
+        using var closing = new LogSignal("Waiting on Connection Lock in HandleConnectionClose");
+        using var argument = new BlockingArgument();
+
+        using var subscription = hub.Connect(
+                server.Url,
+                build: builder => builder.Services.AddLogging(x => x.SetMinimumLevel(LogLevel.Trace).AddProvider(closing)))
+            .Subscribe(recorder);
+        await recorder.WaitForAsync(HubStatusKind.Connected);
+
+        // The 2nd send passes the check of the connection and waits for the 1st
+        var first = Task.Run(async () => await hub.TrySendAsync("Echo", argument, Cancel), Cancel);
+        await argument.Entered;
+        var second = invoke ? hub.TryInvokeAsync("Ping", Cancel).AsTask() : hub.TrySendAsync("Ping", Cancel).AsTask();
+        Assert.False(second.IsCompleted);
+
+        server.Tracker.Abort();
+        await closing.Logged;
+        argument.Release();
+
+        await first;
+        Assert.False(await second);
+    }
+
+    [Fact]
+    public async Task ClosedBeforeInvokeReturnsPropagates()
+    {
+        await using var server = await HubServer.CreateAsync();
+        await using var hub = new ReactiveHubConnection(retryDelays: FastRetryDelays);
+        using var recorder = new Recorder<HubStatus>();
+
+        using var subscription = hub.Connect(server.Url).Subscribe(recorder);
+        await recorder.WaitForAsync(HubStatusKind.Connected);
+
+        var invoke = hub.TryInvokeAsync("Hang", Cancel).AsTask();
+        await server.WaitForEventsAsync(2);
+        server.Tracker.Abort();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => invoke);
+    }
+
     // ------------------------------------------------------------
     // Status
     // ------------------------------------------------------------
@@ -595,6 +688,84 @@ public sealed class ReactiveHubConnectionTests
         {
             await hub.DisposeAsync().AsTask().WaitAsync(TestSettings.Timeout, Cancel);
         }
+    }
+
+    // ------------------------------------------------------------
+    // Reentrancy
+    // ------------------------------------------------------------
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task DisposeSubscriptionFromSubscriber(bool fromStatus)
+    {
+        await using var server = await HubServer.CreateAsync();
+        await using var hub = new ReactiveHubConnection(retryDelays: FastRetryDelays);
+        using var connection = new SerialDisposable();
+
+        using var watching = SubscribeConnected(hub, server.Url, fromStatus, connection, connection.Dispose);
+
+        var events = await server.WaitForEventsAsync(2);
+        Assert.StartsWith("disconnected:", events[1], StringComparison.Ordinal);
+        Assert.Null(hub.ConnectionId);
+        Assert.Equal(HubStatusKind.Disconnected, (await hub.Status.FirstAsync()).Kind);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ConnectFromSubscriber(bool fromStatus)
+    {
+        await using var server = await HubServer.CreateAsync();
+        await using var hub = new ReactiveHubConnection(retryDelays: FastRetryDelays);
+        using var recorder = new Recorder<HubStatus>();
+        using var connection1 = new SerialDisposable();
+        using var connection2 = new SerialDisposable();
+
+        using var watching = SubscribeConnected(
+            hub,
+            server.Url,
+            fromStatus,
+            connection1,
+            () => connection2.Disposable = hub.Connect(server.Url).Subscribe(recorder));
+
+        var connected = await recorder.WaitForAsync(HubStatusKind.Connected);
+        Assert.Equal(connected.ConnectionId, hub.ConnectionId);
+
+        var events = await server.WaitForEventsAsync(3);
+        Assert.StartsWith("disconnected:", events[1], StringComparison.Ordinal);
+        Assert.Equal($"connected:{connected.ConnectionId}", events[2]);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task InvokeFromSubscriber(bool fromStatus)
+    {
+        await using var server = await HubServer.CreateAsync();
+        await using var hub = new ReactiveHubConnection(retryDelays: FastRetryDelays);
+        using var results = new Recorder<Task<string>>();
+        using var connection = new SerialDisposable();
+
+        using var watching = SubscribeConnected(
+            hub,
+            server.Url,
+            fromStatus,
+            connection,
+            () => results.OnNext(hub.InvokeAsync<string>("Echo", "hello", Cancel).AsTask()));
+
+        Assert.Equal("hello", await await results.NextAsync());
+    }
+
+    // Connects and runs the action in the first notification of connected
+    private static IDisposable SubscribeConnected(ReactiveHubConnection hub, Uri url, bool fromStatus, SerialDisposable connection, Action action)
+    {
+        static IObservable<HubStatus> TakeConnected(IObservable<HubStatus> source) => source.Where(static x => x.Kind == HubStatusKind.Connected).Take(1);
+
+        var watching = fromStatus ? TakeConnected(hub.Status).Subscribe(_ => action()) : Disposable.Empty;
+        var source = hub.Connect(url).Publish(x => fromStatus ? x : x.Merge(TakeConnected(x).Do(_ => action())));
+        connection.Disposable = source.Subscribe();
+        return watching;
     }
 
     // ------------------------------------------------------------
@@ -779,5 +950,11 @@ public sealed class ReactiveHubConnectionTests
     public void EmptyRetryDelaysIsRejected()
     {
         Assert.Throws<ArgumentException>(() => new ReactiveHubConnection(retryDelays: []));
+    }
+
+    [Fact]
+    public void NegativeRetryDelaysIsRejected()
+    {
+        Assert.Throws<ArgumentOutOfRangeException>(() => new ReactiveHubConnection(retryDelays: [TimeSpan.Zero, Timeout.InfiniteTimeSpan]));
     }
 }

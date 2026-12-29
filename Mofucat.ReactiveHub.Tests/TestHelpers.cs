@@ -2,10 +2,12 @@ namespace Mofucat.ReactiveHub;
 
 using System.Net;
 using System.Reactive.Concurrency;
+using System.Text.Json.Serialization;
 using System.Threading.Channels;
 
 using Microsoft.AspNetCore.Connections;
 using Microsoft.AspNetCore.Http.Connections.Client;
+using Microsoft.Extensions.Logging;
 using Microsoft.Reactive.Testing;
 
 public static class TestSettings
@@ -133,5 +135,78 @@ public sealed class FailingStopConnection : HttpConnection
     {
         await base.DisposeAsync();
         throw new IOException("Close failed.");
+    }
+}
+
+// Argument that blocks the send (the lock of HubConnection is held) until released
+public sealed class BlockingArgument : IDisposable
+{
+    private readonly ManualResetEventSlim released = new();
+
+    private readonly TaskCompletionSource entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    [JsonIgnore]
+    public Task Entered => entered.Task.WaitAsync(TestSettings.Timeout);
+
+    public string Value
+    {
+        get
+        {
+            entered.TrySetResult();
+            return released.Wait(TestSettings.Timeout) ? "released" : "timeout";
+        }
+    }
+
+    public void Dispose()
+    {
+        released.Dispose();
+    }
+
+    public void Release() => released.Set();
+}
+
+public sealed class FailingArgument
+{
+    private readonly InvalidOperationException failure;
+
+    public string Value => throw failure;
+
+    public FailingArgument(InvalidOperationException failure)
+    {
+        this.failure = failure;
+    }
+}
+
+// Signals when a log that starts with the text is written
+public sealed class LogSignal : ILoggerProvider, ILogger
+{
+    private readonly string text;
+
+    private readonly TaskCompletionSource logged = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    public Task Logged => logged.Task.WaitAsync(TestSettings.Timeout);
+
+    public LogSignal(string text)
+    {
+        this.text = text;
+    }
+
+    public void Dispose()
+    {
+    }
+
+    public ILogger CreateLogger(string categoryName) => this;
+
+    public IDisposable? BeginScope<TState>(TState state)
+        where TState : notnull => null;
+
+    public bool IsEnabled(LogLevel logLevel) => true;
+
+    public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+    {
+        if (formatter(state, exception).StartsWith(text, StringComparison.Ordinal))
+        {
+            logged.TrySetResult();
+        }
     }
 }

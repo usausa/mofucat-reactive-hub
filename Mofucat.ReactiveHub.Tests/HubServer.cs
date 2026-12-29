@@ -36,7 +36,6 @@ public sealed class HubServer : IAsyncDisposable
         builder.Services.AddSignalR(options =>
         {
             options.KeepAliveInterval = TimeSpan.FromSeconds(1);
-            options.ClientTimeoutInterval = TimeSpan.FromSeconds(2);
         });
 
         app = builder.Build();
@@ -112,6 +111,9 @@ public sealed class ConnectionTracker
 
     public int RejectCount { get; set; }
 
+    // Aborts the latest connection
+    public Action Abort { get; set; } = static () => { };
+
     public IReadOnlyList<string> Events
     {
         get
@@ -145,6 +147,7 @@ public sealed class TestHub : Hub
 
     public override Task OnConnectedAsync()
     {
+        tracker.Abort = Context.Abort;
         tracker.Add($"connected:{Context.ConnectionId}");
         if (tracker.RejectCount > 0)
         {
@@ -170,6 +173,13 @@ public sealed class TestHub : Hub
     public Task Broadcast(string text) => Clients.All.SendAsync("Message", text);
 
     public Task Ping() => Clients.Caller.SendAsync("Message", "pong");
+
+    // Does not return until the connection is closed
+    public Task Hang()
+    {
+        tracker.Add("hang");
+        return Task.Delay(Timeout.Infinite, Context.ConnectionAborted);
+    }
 
     public void Fail() => throw new HubException("failed");
 

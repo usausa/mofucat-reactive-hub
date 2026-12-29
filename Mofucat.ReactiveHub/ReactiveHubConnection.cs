@@ -22,6 +22,8 @@ using Microsoft.AspNetCore.SignalR.Client;
 // - Dispose() stops the running connection. Connect() / On() / invocations throw ObjectDisposedException afterwards.
 public sealed class ReactiveHubConnection : IDisposable, IAsyncDisposable
 {
+    private const string InactiveMessage = "the connection is not active";
+
     private static readonly TimeSpan[] DefaultRetryDelays =
     [
         TimeSpan.Zero,
@@ -82,6 +84,10 @@ public sealed class ReactiveHubConnection : IDisposable, IAsyncDisposable
         if (this.retryDelays.Count == 0)
         {
             throw new ArgumentException("Retry delays cannot be empty", nameof(retryDelays));
+        }
+        foreach (var delay in this.retryDelays)
+        {
+            ArgumentOutOfRangeException.ThrowIfLessThan(delay, TimeSpan.Zero, nameof(retryDelays));
         }
         this.scheduler = scheduler ?? Scheduler.Default;
         reconnectPolicy = new BackoffRetryPolicy(this.retryDelays);
@@ -185,7 +191,15 @@ public sealed class ReactiveHubConnection : IDisposable, IAsyncDisposable
             }
 
             // Complete the previous observer and stop the previous connection (the new connection waits for the stop)
-            previous?.Dispose();
+            try
+            {
+                previous?.Dispose();
+            }
+            catch
+            {
+                Release(session);
+                throw;
+            }
 
             return Disposable.Create(() => Release(session));
         });
@@ -370,8 +384,15 @@ public sealed class ReactiveHubConnection : IDisposable, IAsyncDisposable
             return false;
         }
 
-        await connection.SendCoreAsync(methodName, args, cancellationToken).ConfigureAwait(false);
-        return true;
+        try
+        {
+            await connection.SendCoreAsync(methodName, args, cancellationToken).ConfigureAwait(false);
+            return true;
+        }
+        catch (InvalidOperationException ex) when (IsInactive(ex))
+        {
+            return false;
+        }
     }
 
     // Invokes if connected (returns false without invoking if not connected)
@@ -389,8 +410,15 @@ public sealed class ReactiveHubConnection : IDisposable, IAsyncDisposable
             return false;
         }
 
-        await connection.InvokeCoreAsync(methodName, args, cancellationToken).ConfigureAwait(false);
-        return true;
+        try
+        {
+            await connection.InvokeCoreAsync(methodName, args, cancellationToken).ConfigureAwait(false);
+            return true;
+        }
+        catch (InvalidOperationException ex) when (IsInactive(ex))
+        {
+            return false;
+        }
     }
 
     // Invokes and returns the result (throws InvalidOperationException if not connected)
@@ -412,6 +440,10 @@ public sealed class ReactiveHubConnection : IDisposable, IAsyncDisposable
 
         return connections.TryGetValue(out var connection) && (connection?.State == HubConnectionState.Connected) ? connection : null;
     }
+
+    private static bool IsInactive(InvalidOperationException exception) =>
+        ((exception as ObjectDisposedException)?.ObjectName == typeof(HubConnection).FullName) ||
+        exception.Message.EndsWith(InactiveMessage, StringComparison.Ordinal);
 
     // ------------------------------------------------------------
     // Session
